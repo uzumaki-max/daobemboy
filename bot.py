@@ -110,7 +110,7 @@ twm = _create_twm()
 # ═══════════════════════════════════════════════════════════════════════════
 
 LEVERAGE      = 20
-ORDER_USDT    = 6.0     # MARGIN per trade. TP/SL & target mingguan otomatis ikut nilai ini.
+ORDER_USDT    = 51.0     # MARGIN per trade. TP/SL & target mingguan otomatis ikut nilai ini.
 MAX_POSITIONS = 1
 
 # Strict Volume & Sideway Filters
@@ -194,7 +194,7 @@ BTC_WINDOW_SEC       = 8.0
 BTC_BREAKER_COOLDOWN = 120.0
 
 # Kill Switch
-DAILY_LOSS   = -20.0
+DAILY_LOSS   = -20000.0
 CONSEC_MAX   = 15
 CONSEC_PAUSE = 10
 
