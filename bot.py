@@ -1,6 +1,25 @@
 """
 Bot Scalping v23.4 — BINANCE FUTURES LIVE & DEMO EXECUTION ENGINE
 ====================================================================
+UPDATES v23.7:
+- SELEKSI KOIN DINAMIS: daftar koin tidak lagi statis. Saat start dan tiap SYMBOL_REFRESH_SEC
+  (default 15 menit), bot mengambil semua kontrak PERPETUAL USDT yang TRADING di Binance Futures,
+  menyaring quoteVolume 24 jam >= MIN_QUOTE_VOLUME_USDT (default 50 juta USDT), lalu mengambil
+  DYNAMIC_TOP_N (default 40) koin dengan |perubahan harga 24 jam| terbesar.
+  Stream kline/depth hanya di-subscribe untuk koin yang baru masuk daftar. BTCUSDT selalu
+  di-subscribe (untuk macro). Kalau gagal ambil data, bot pakai daftar SYMBOLS statis (fallback).
+  Diatur lewat DYNAMIC_SYMBOLS_ENABLED.
+
+UPDATES v23.6:
+- PAPER WARM-UP SAAT START: begitu bot jalan, entry pertama dilakukan di PAPER (posisi virtual,
+  tanpa order API, harga market real, TP/SL/LOSS_TIMEOUT sama persis). Statistik paper TIDAK
+  dicatat ke _stats / weekly PnL / kill switch / learning (ATH, loss, profit dll) — hanya masuk
+  trade_log sebagai history dengan label [PAPER].
+  * Paper PROFIT -> mode tetap NORMAL, lanjut paper lagi.
+  * Paper LOSS   -> mode pindah ke INVERTED (arah terkunci), fase paper selesai, dan entry
+                    berikutnya langsung REAL di akun dengan mode INVERTED.
+  Diatur lewat PAPER_START_ENABLED.
+
 UPDATES v23.5:
 - TARGET MINGGUAN OTOMATIS IKUT MARGIN: margin $3 -> target $2/minggu. Setiap margin naik +$3,
   target mingguan naik +$2 (margin $6 -> $4 | $9 -> $6 | $12 -> $8 | ... | $300 -> $200 | dst).
@@ -18,9 +37,9 @@ UPDATES v23.3:
   ditutup oleh TP atau SL.
 - TP & SL FIXED dalam USDT, naik bertahap setiap margin naik +$3:
       Margin $3  -> TP +$1.5 | SL -$1
-      Margin $6  -> TP +$2   | SL -$1.5
-      Margin $9  -> TP +$2.5 | SL -$2
-      Margin $12 -> TP +$3   | SL -$2.5   (dan seterusnya: tiap +$3 margin, TP +$0.5 & SL +$0.5)
+      Margin $6  -> TP +$3   | SL -$2
+      Margin $9  -> TP +$4.5 | SL -$3
+      Margin $12 -> TP +$6   | SL -$4     (dan seterusnya: tiap +$3 margin, TP +$1.5 & SL +$1)
 - Harga TP/SL dihitung dari notional asli (qty x harga entry), dan dikompensasi fee (opsional)
   supaya PnL NET yang kena persis sesuai target.
 - Target mingguan tetap = ORDER_USDT (margin).
@@ -110,8 +129,22 @@ twm = _create_twm()
 # ═══════════════════════════════════════════════════════════════════════════
 
 LEVERAGE      = 20
-ORDER_USDT    = 51.0     # MARGIN per trade. TP/SL & target mingguan otomatis ikut nilai ini.
+ORDER_USDT    = 3.0     # MARGIN per trade. TP/SL & target mingguan otomatis ikut nilai ini.
 MAX_POSITIONS = 1
+
+# ── PAPER WARM-UP (v23.6) ──────────────────────────────────────────────────
+# True = saat bot start, entry pertama di PAPER dulu (tanpa order API). Setelah paper LOSS,
+# mode pindah ke INVERTED dan entry berikutnya REAL di akun. False = langsung real seperti biasa.
+PAPER_START_ENABLED = True
+
+# ── DYNAMIC SYMBOL SELECTION (v23.7) ───────────────────────────────────────
+# True = daftar koin diambil otomatis dari semua kontrak PERPETUAL USDT Binance Futures:
+# filter volume 24 jam minimum, lalu urut berdasarkan |perubahan harga 24 jam| terbesar.
+# False = pakai daftar SYMBOLS statis seperti sebelumnya.
+DYNAMIC_SYMBOLS_ENABLED = True
+MIN_QUOTE_VOLUME_USDT   = 50_000_000   # minimal volume 24 jam (USDT)
+DYNAMIC_TOP_N           = 40           # jumlah koin teraktif yang di-scan
+SYMBOL_REFRESH_SEC      = 900          # refresh daftar koin tiap 15 menit
 
 # Strict Volume & Sideway Filters
 MIN_VOLUME_RATIO = 0.85
@@ -138,14 +171,15 @@ SAME_SIDE_EXTRA_SCORE      = 12
 
 # ── FIXED USDT RISK (NAIK BERTAHAP SETIAP MARGIN +$3) ──────────────────────
 # Dasar (margin $3): TP +$1.5 | SL -$1.
-# Setiap margin naik +$3 (MARGIN_STEP): TP naik +$0.5 (TP_STEP_USDT) dan SL naik +$0.5 (SL_STEP_USDT).
-#   margin 3 -> TP 1.5 / SL 1 | margin 6 -> TP 2 / SL 1.5 | margin 9 -> TP 2.5 / SL 2 | margin 12 -> TP 3 / SL 2.5
+# Setiap margin naik +$3 (MARGIN_STEP): TP naik +$1.5 (TP_STEP_USDT) dan SL naik +$1 (SL_STEP_USDT).
+# Jarak harga TP/SL TETAP di semua margin: TP 2.50% | SL 1.67% dari notional (margin x leverage 20).
+#   margin 3 -> TP 1.5 / SL 1 | margin 6 -> TP 3 / SL 2 | margin 9 -> TP 4.5 / SL 3 | margin 30 -> TP 15 / SL 10
 BASE_MARGIN_USDT = 3.0
 BASE_TP_USDT     = 1.5
 BASE_SL_USDT     = 1.0
 MARGIN_STEP      = 3.0
-TP_STEP_USDT     = 0.5
-SL_STEP_USDT     = 0.5
+TP_STEP_USDT     = 1.5
+SL_STEP_USDT     = 1.0
 
 FEE_RATE          = 0.0004   # taker fee per sisi (0.04%) — dipakai untuk kompensasi fee
 FEE_COMPENSATION  = True     # True = PnL NET (setelah fee) yang kena target TP/SL | False = PnL GROSS
@@ -194,7 +228,6 @@ BTC_WINDOW_SEC       = 8.0
 BTC_BREAKER_COOLDOWN = 120.0
 
 # Kill Switch
-DAILY_LOSS   = -20000.0
 CONSEC_MAX   = 15
 CONSEC_PAUSE = 10
 
@@ -204,6 +237,8 @@ MIN_TRADES_FOR_WEIGHT = 20
 # ═══════════════════════════════════════════════════════════════════════════
 #  SYMBOLS
 # ═══════════════════════════════════════════════════════════════════════════
+# Daftar statis ini dipakai kalau DYNAMIC_SYMBOLS_ENABLED = False, atau sebagai fallback
+# kalau pengambilan daftar dinamis gagal.
 SYMBOLS = [
     "BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT",
     "ADAUSDT", "DOGEUSDT", "AVAXUSDT", "TRXUSDT", "DOTUSDT",
@@ -425,7 +460,7 @@ class DynamicRiskManager:
     def calculate_levels(entry_price: float, execution_side: str, atr: float, quantity: float = None) -> Dict[str, float]:
         """
         TP/SL ditentukan dari NILAI USDT (lihat tp_sl_usdt), bukan dari ATR/persen:
-            margin 3 -> TP 1.5 / SL 1 | margin 6 -> TP 2 / SL 1.5 | margin 9 -> TP 2.5 / SL 2 | dst (+0.5 / +0.5 per +$3 margin)
+            margin 3 -> TP 1.5 / SL 1 | margin 6 -> TP 3 / SL 2 | margin 9 -> TP 4.5 / SL 3 | dst (+1.5 / +1 per +$3 margin)
         Harga TP/SL = entry +/- (target USDT / notional), notional = quantity x entry
         (kalau quantity tidak diberikan, dipakai notional ideal = margin x leverage).
         Jika FEE_COMPENSATION aktif, TP digeser sedikit lebih jauh dan SL sedikit lebih dekat
@@ -705,6 +740,10 @@ _ws_last_msg_ts  = time.time()
 WS_STALE_SEC     = 30
 MARKPRICE_FRESH_SEC = 10
 
+# v23.7: pencatat simbol yang sudah di-subscribe (supaya tidak subscribe dobel saat daftar koin berubah)
+_sub_kline = set()
+_sub_depth = set()
+
 _macro = {"btc": "UNKNOWN"}
 _ks    = {"active": False, "reason": "", "resume": 0, "consec": 0, "daily": 0.0, "day_reset": 0}
 _stats = {
@@ -741,6 +780,9 @@ def weekly_target_check() -> Tuple[bool, str]:
 is_logic_inverted = False 
 _inverted_forced_side = None
 _last_failed_execution_side = None
+
+# v23.6: True = bot masih di fase PAPER (entry virtual). Jadi False setelah paper pertama LOSS.
+_paper_phase = PAPER_START_ENABLED
 
 live_positions = {}
 cooldown_list  = {}
@@ -953,9 +995,6 @@ def ks_check():
     if k["active"]: return True, k["reason"]
     day = now - (now % 86400)
     if day > k["day_reset"]: k["daily"], k["day_reset"] = 0.0, day
-    if k["daily"] <= DAILY_LOSS:
-        k["active"], k["reason"], k["resume"] = True, f"daily({k['daily']:.2f})", day + 86400
-        return True, k["reason"]
     if k["consec"] >= CONSEC_MAX:
         k["active"], k["reason"], k["resume"] = True, f"consec({k['consec']})", now + CONSEC_PAUSE
         return True, k["reason"]
@@ -1003,6 +1042,131 @@ def _fetch_order_fills(sym, order_id, tries=5, delay=0.6):
         time.sleep(delay)
     return None
 
+# ───────────────────────────────────────────────────────────────────────────
+#  PAPER WARM-UP (v23.6) — posisi virtual, TANPA order API, statistik tidak dicatat
+# ───────────────────────────────────────────────────────────────────────────
+
+def _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, execution_side):
+    """Buka posisi PAPER: harga dari market real, TP/SL sama persis dengan real, tidak ada order ke Binance.
+    Slot posisi sudah di-reserve oleh live_open (live_positions[sym] = {"_r": True})."""
+    px_now = price_live(sym)
+    if px_now > 0: price = px_now
+
+    try:
+        q_val = qty(sym, price)
+        if q_val <= 0: raise ValueError("quantity <= 0")
+    except Exception as e:
+        _log_err(f"paper_qty_{sym}", e)
+        with _lock: live_positions.pop(sym, None)
+        return
+
+    risk = DynamicRiskManager.calculate_levels(price, execution_side, atr, quantity=q_val)
+    open_ts = time.time()
+
+    pos = {
+        "side": execution_side,
+        "orig_signal": orig_direction,
+        "entry": price,
+        "qty": q_val,
+        "open_time": open_ts,
+        "open_time_wita": datetime.fromtimestamp(open_ts, tz=WITA_TZ).strftime("%H:%M:%S"),
+        "score": score,
+        "sigs": sigs,
+        "atr": atr,
+        "regime": regime,
+        "bias": bias,
+        "tp_pct": risk["tp_pct"],
+        "sl_pct": risk["sl_pct"],
+        "tp_price": risk["tp_price"],
+        "sl_price": risk["sl_price"],
+        "tp_usdt": risk["tp_usdt"],
+        "sl_usdt": risk["sl_usdt"],
+        "peak_price": price,
+        "mode": "PAPER",
+        "order_id": None,
+        "entry_fee": None,
+        "loss_since": None,
+        "paper": True,
+    }
+
+    with _lock:
+        live_positions[sym] = pos
+
+    d = "🟢" if execution_side == "LONG" else "🔴"
+    print(
+        f"\n  📝{d} [PAPER ENTRY] {sym} EXEC:{execution_side} (Signal:{orig_direction}) @{price:.6g} | "
+        f"QTY:{q_val:.8g} | TP:+{risk['tp_usdt']:.2f}U @{risk['tp_price']:.6g} | "
+        f"SL:-{risk['sl_usdt']:.2f}U @{risk['sl_price']:.6g} | In:{pos['open_time_wita']} WITA | (TIDAK ada order ke Binance)"
+    )
+
+def _paper_close(sym, pos, reason, price=None):
+    """Tutup posisi PAPER. Hasil TIDAK masuk _stats / weekly PnL / kill switch / learning.
+    Hanya masuk trade_log (history). Paper PROFIT -> tetap NORMAL & lanjut paper.
+    Paper LOSS -> flip ke INVERTED (arah terkunci), fase paper selesai, entry berikutnya REAL."""
+    global is_logic_inverted, _inverted_forced_side, _last_failed_execution_side, _paper_phase
+
+    side = pos["side"]
+    q_val = pos["qty"]
+    entry = pos["entry"]
+
+    px = price_live(sym)
+    if px <= 0:
+        px = price if (price is not None and price > 0) else entry
+
+    if side == "LONG":
+        gross_pnl = (px - entry) * q_val
+        pct = (px - entry) / entry * 100
+    else:
+        gross_pnl = (entry - px) * q_val
+        pct = (entry - px) / entry * 100
+
+    fee_total = (entry * q_val + px * q_val) * FEE_RATE
+    pnl = gross_pnl - fee_total
+    won = pnl >= 0
+    e_icon = "🟢" if won else "🔴"
+
+    close_ts = time.time()
+    hold = close_ts - pos["open_time"]
+    close_wita = datetime.fromtimestamp(close_ts, tz=WITA_TZ).strftime("%H:%M:%S")
+    open_wita = pos.get("open_time_wita", datetime.fromtimestamp(pos["open_time"], tz=WITA_TZ).strftime("%H:%M:%S"))
+
+    _coin_cooldown[sym] = close_ts + COIN_COOLDOWN_SEC
+
+    if not won:
+        # Paper NORMAL loss -> mulai REAL di mode INVERTED (arah dikunci berlawanan dengan sisi yang loss)
+        _last_failed_execution_side = side
+        is_logic_inverted = True
+        _inverted_forced_side = "LONG" if side == "SHORT" else "SHORT"
+        _paper_phase = False
+        print(f"  🔄 [PAPER LOSS] Paper {side} LOSS ({pnl:+.4f}U)! Fase PAPER selesai — entry REAL mulai di mode INVERTED, KUNCI arah eksekusi ke: {_inverted_forced_side}")
+    else:
+        _last_failed_execution_side = None
+        print(f"  ✅ [PAPER PROFIT] Paper {side} PROFIT ({pnl:+.4f}U)! Mode tetap NORMAL — lanjut PAPER sampai ada paper loss.")
+
+    # Slot dilepas SETELAH mode ter-flip & cooldown terpasang (sama seperti live_close)
+    with _lock:
+        live_positions.pop(sym, None)
+
+    print(
+        f"  📝{e_icon} [PAPER EXIT] {sym} {side} CLOSE [PAPER] — {reason} | "
+        f"{entry:.6g}→{px:.6g} ({pct:+.3f}%) hold:{hold:.0f}s | PnL Net:{pnl:+.5f}U (Gross:{gross_pnl:+.5f} Fee:{fee_total:.5f}) (EST) | Out:{close_wita} WITA | (TIDAK dicatat ke statistik)"
+    )
+
+    # History saja — TIDAK menyentuh _stats, _weekly_pnl, ks_upd, learning
+    trade_log.append({
+        "sym": sym, "side": side, "entry": round(entry, 7),
+        "exit": round(px, 7), "pnl": round(pnl, 5),
+        "gross": round(gross_pnl, 5), "fee": round(fee_total, 5),
+        "est": True,
+        "reason": reason, "hold": int(hold),
+        "in_wita": open_wita,
+        "out_wita": close_wita,
+        "mode": "PAPER",
+    })
+
+    _hot_syms.appendleft(sym)
+    _rescan_q.put(1)
+
 def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_profile):
     global is_logic_inverted, _inverted_forced_side
 
@@ -1026,6 +1190,12 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
         if sym in live_positions or len(live_positions) >= MAX_POSITIONS:
             return
         live_positions[sym] = {"_r": True}
+        paper_now = _paper_phase   # v23.6: snapshot fase saat slot di-reserve
+
+    # v23.6: fase PAPER -> posisi virtual, tidak ada order ke Binance
+    if paper_now:
+        _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, execution_side)
+        return
 
     px_now = price_live(sym)
     if px_now > 0: price = px_now
@@ -1125,6 +1295,11 @@ def live_close(sym, reason, price=None):
         if pos is None or pos.get("_r") or pos.get("_closing"):
             return
         pos["_closing"] = True
+
+    # v23.6: posisi PAPER ditutup secara virtual (tanpa order API & tanpa statistik)
+    if pos.get("paper"):
+        _paper_close(sym, pos, reason, price)
+        return
 
     side = pos["side"]
     q_val = pos["qty"]
@@ -1441,12 +1616,14 @@ def t_monitor():
 
 def t_slot_filler(syms):
     scan_idx = 0
-    n_bat = max(1, math.ceil(len(syms) / BATCH_SIZE))
     while True:
         try:
             slots = MAX_POSITIONS - len(live_positions)
             if slots <= 0 or ks_check()[0] or weekly_target_check()[0]:
                 time.sleep(SLOT_FILL_INT); continue
+
+            # v23.7: jumlah batch dihitung ulang tiap putaran karena daftar koin bisa berubah
+            n_bat = max(1, math.ceil(len(syms) / BATCH_SIZE))
 
             now = time.time()
             with _lock:
@@ -1505,6 +1682,97 @@ def t_macro():
         except Exception as e:
             _log_err("t_macro", e)
         time.sleep(10)
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  DYNAMIC SYMBOL SELECTION (v23.7)
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _perp_usdt_symbols(info) -> set:
+    """Semua kontrak PERPETUAL quote USDT berstatus TRADING (tanpa kontrak delivery / nama non-ASCII)."""
+    out = set()
+    for s in info.get("symbols", []):
+        try:
+            sym = s["symbol"]
+            if (s.get("status") == "TRADING" and s.get("contractType") == "PERPETUAL"
+                    and s.get("quoteAsset") == "USDT" and sym.isascii() and "_" not in sym):
+                out.add(sym)
+        except Exception:
+            pass
+    return out
+
+def select_dynamic_symbols(perp_valid: set) -> List[str]:
+    """Filter quoteVolume 24 jam >= MIN_QUOTE_VOLUME_USDT, urut |perubahan harga 24 jam| terbesar, ambil top N."""
+    raw = _rest_call("dyn_ticker", client.futures_ticker, retries=1)
+    cands = []
+    for t in raw:
+        sym = t.get("symbol")
+        if sym not in perp_valid:
+            continue
+        try:
+            qv = float(t["quoteVolume"])
+            pct = abs(float(t["priceChangePercent"]))
+        except Exception:
+            continue
+        if qv < MIN_QUOTE_VOLUME_USDT:
+            continue
+        cands.append((sym, pct))
+    cands.sort(key=lambda x: x[1], reverse=True)
+    return [s for s, _ in cands[:DYNAMIC_TOP_N]]
+
+def _subscribe_new_symbols(new_syms: List[str]):
+    """Subscribe stream kline 5m & depth hanya untuk koin yang belum pernah di-subscribe, lalu bootstrap data historisnya."""
+    new_k = [s for s in new_syms if s not in _sub_kline]
+    new_d = [s for s in new_syms if s not in _sub_depth]
+
+    for i in range(0, len(new_k), 50):
+        chunk = new_k[i:i + 50]
+        twm.start_futures_multiplex_socket(
+            callback=handle_kline_multiplex,
+            streams=[f"{s.lower()}@kline_5m" for s in chunk]
+        )
+        _sub_kline.update(chunk)
+        time.sleep(0.15)
+
+    for i in range(0, len(new_d), DEPTH_SOCKET_CHUNK):
+        chunk = new_d[i:i + DEPTH_SOCKET_CHUNK]
+        twm.start_futures_multiplex_socket(
+            callback=handle_depth_multiplex,
+            streams=[f"{s.lower()}@depth10" for s in chunk]
+        )
+        _sub_depth.update(chunk)
+        time.sleep(0.15)
+
+    # Bootstrap data historis di thread ini supaya scanner tidak timeout saat pertama kali memindai koin baru
+    for s in new_k:
+        with _kline_lock:
+            has = s in _kline_cache
+        if not has:
+            _bootstrap_klines(s, Client.KLINE_INTERVAL_5MINUTE, 100)
+
+def t_symbol_refresh(syms: List[str], perp_valid: set):
+    """Refresh daftar koin teraktif tiap SYMBOL_REFRESH_SEC. Daftar `syms` diperbarui in-place
+    supaya t_slot_filler & t_rescan otomatis memakai daftar terbaru."""
+    while True:
+        time.sleep(SYMBOL_REFRESH_SEC)
+        try:
+            new_list = select_dynamic_symbols(perp_valid)
+            if not new_list:
+                print("  ⚠️ [SYMBOL REFRESH] Hasil kosong — daftar koin lama dipertahankan.")
+                continue
+
+            _subscribe_new_symbols(new_list)
+
+            old = set(syms)
+            added = [s for s in new_list if s not in old]
+            removed = [s for s in syms if s not in set(new_list)]
+            syms[:] = new_list
+
+            now_wita = datetime.now(tz=WITA_TZ).strftime("%H:%M:%S")
+            print(f"\n  🔁 [SYMBOL REFRESH {now_wita} WITA] {len(new_list)} koin aktif (vol24h >= {MIN_QUOTE_VOLUME_USDT/1e6:.0f}M) | +{len(added)} baru, -{len(removed)} keluar")
+            if added:
+                print(f"      ➕ {', '.join(added[:15])}{' ...' if len(added) > 15 else ''}")
+        except Exception as e:
+            _log_err("t_symbol_refresh", e)
 
 def handle_all_ticker(msg):
     global _ws_last_msg_ts, _ws_ticker_cache, _ws_ticker_ts
@@ -1580,6 +1848,7 @@ def run_bot():
     print(f"║  4. Target Mingguan = ${weekly_target_usdt():.2f} (margin ${ORDER_USDT:.2f}) | Reset Senin WITA     ║")
     print(f"║  5. Margin=${ORDER_USDT:.2f} | TP=+${tp_u:.2f} | SL=-${sl_u:.2f} per trade               ║")
     print(f"║  6. Loss Time Limit: cut kalau minus terus {MAX_LOSS_HOLD_SECONDS/60:.0f} menit (reset jika profit) ║")
+    print(f"║  7. Paper Warm-Up: {'AKTIF (paper dulu, real mulai INVERTED)' if PAPER_START_ENABLED else 'NONAKTIF (langsung real)':<46} ║")
     print("╚════════════════════════════════════════════════════════════════════╝")
     
     try:
@@ -1590,18 +1859,35 @@ def run_bot():
 
     syms = list(dict.fromkeys([s for s in SYMBOLS if s in valid]))
 
+    # v23.7: seleksi koin dinamis (fallback ke daftar statis kalau gagal / hasil kosong)
+    perp_valid = _perp_usdt_symbols(info)
+    if DYNAMIC_SYMBOLS_ENABLED:
+        try:
+            dyn = select_dynamic_symbols(perp_valid)
+            if dyn:
+                syms = dyn
+                print(f"  🎯 [DYNAMIC SYMBOLS] {len(syms)} koin teraktif (vol24h >= {MIN_QUOTE_VOLUME_USDT/1e6:.0f}M USDT, urut |perubahan 24j|): {', '.join(syms[:10])} ...")
+            else:
+                print("  ⚠️ [DYNAMIC SYMBOLS] Hasil kosong — pakai daftar SYMBOLS statis.")
+        except Exception as e:
+            print(f"  ⚠️ [DYNAMIC SYMBOLS] Gagal ambil daftar dinamis ({type(e).__name__}: {e}) — pakai daftar SYMBOLS statis.")
+
     twm.start()
     twm.start_all_mark_price_socket(callback=handle_mark_price, fast=MARK_PRICE_FAST)
     twm.start_futures_multiplex_socket(callback=handle_all_ticker, streams=["!ticker@arr"])
 
-    kline_streams = [f"{s.lower()}@kline_5m" for s in syms]
+    # v23.7: BTCUSDT selalu di-subscribe (dipakai t_macro) walau tidak masuk daftar koin aktif
+    kline_syms = list(dict.fromkeys(syms + ["BTCUSDT"]))
+    kline_streams = [f"{s.lower()}@kline_5m" for s in kline_syms]
     twm.start_futures_multiplex_socket(callback=handle_kline_multiplex, streams=kline_streams)
+    _sub_kline.update(kline_syms)
     twm.start_futures_multiplex_socket(callback=handle_btc_aggtrade, streams=["btcusdt@aggtrade"])
 
     for i in range(0, len(syms), DEPTH_SOCKET_CHUNK):
         chunk = syms[i:i + DEPTH_SOCKET_CHUNK]
         depth_streams = [f"{s.lower()}@depth10" for s in chunk]
         twm.start_futures_multiplex_socket(callback=handle_depth_multiplex, streams=depth_streams)
+        _sub_depth.update(chunk)
         time.sleep(0.15)
 
     print("  ⏳ Memulai Instant Warm-Up: Sinkronisasi data awal WebSocket...")
@@ -1613,6 +1899,8 @@ def run_bot():
     threading.Thread(target=t_slot_filler, args=(syms,), daemon=True).start()
     threading.Thread(target=t_rescan, args=(syms,), daemon=True).start()
     threading.Thread(target=t_macro, daemon=True).start()
+    if DYNAMIC_SYMBOLS_ENABLED:
+        threading.Thread(target=t_symbol_refresh, args=(syms, perp_valid), daemon=True).start()
 
     _rescan_q.put(1)
     
@@ -1626,6 +1914,8 @@ def run_bot():
         guard_status = f" | Guard:[{_last_failed_execution_side}]" if _last_failed_execution_side else ""
         print(f"\n{'═'*68}")
         print(f"  #{cycle} {now_wita} WITA | BTC_5M:{_macro['btc']} Mode:[{mode_str}{forced_str}]{guard_status} ActivePos:({len(live_positions)}/{MAX_POSITIONS}) PnL:{_stats['pnl']:+.4f}U | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
+        if _paper_phase:
+            print("  📝 PAPER WARM-UP AKTIF — entry masih virtual (tanpa order & tanpa statistik) sampai ada paper LOSS, lalu REAL mulai di mode INVERTED")
 
         wk_target = weekly_target_check()
         if wk_target[0]: print(f"  🎯 WEEKLY PAUSED: {wk_target[1]} — Menunggu Hari Senin untuk Reset OOT")
