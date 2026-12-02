@@ -1,6 +1,17 @@
 """
 Bot Scalping v23.4 — BINANCE FUTURES LIVE & DEMO EXECUTION ENGINE
 ====================================================================
+UPDATES v23.8:
+- FILTER KESESUAIAN ARAH vs KONDISI MARKET KOIN: entry LONG hanya di koin yang memang sedang naik /
+  masih mau naik, entry SHORT hanya di koin yang sedang turun / masih mau turun. Berlaku di mode
+  NORMAL maupun INVERTED (patokannya arah EKSEKUSI final, bukan arah sinyal).
+  * Skor: kalau arah eksekusi terkunci beda dengan sinyal (INVERTED), skor dihitung ulang untuk
+    arah eksekusi dan harus >= MIN_SCORE.
+  * Tren 24 jam: LONG butuh perubahan 24j >= +MIN_24H_ALIGN_PCT, SHORT butuh <= -MIN_24H_ALIGN_PCT.
+  * Tren candle 5m: LONG butuh close > EMA21, EMA9 > EMA21 & momentum 5 candle positif
+    (SHORT kebalikannya).
+  Diatur lewat TREND_ALIGN_ENABLED & MIN_24H_ALIGN_PCT.
+
 UPDATES v23.7:
 - SELEKSI KOIN DINAMIS: daftar koin tidak lagi statis. Saat start dan tiap SYMBOL_REFRESH_SEC
   (default 15 menit), bot mengambil semua kontrak PERPETUAL USDT yang TRADING di Binance Futures,
@@ -145,6 +156,12 @@ DYNAMIC_SYMBOLS_ENABLED = True
 MIN_QUOTE_VOLUME_USDT   = 50_000_000   # minimal volume 24 jam (USDT)
 DYNAMIC_TOP_N           = 40           # jumlah koin teraktif yang di-scan
 SYMBOL_REFRESH_SEC      = 900          # refresh daftar koin tiap 15 menit
+
+# ── TREND ALIGNMENT (v23.8) ────────────────────────────────────────────────
+# True = LONG hanya di koin yang sedang naik / masih mau naik, SHORT hanya di koin yang sedang
+# turun / masih mau turun (berlaku di mode NORMAL & INVERTED, patokannya arah eksekusi final).
+TREND_ALIGN_ENABLED = True
+MIN_24H_ALIGN_PCT   = 1.0    # LONG butuh perubahan 24j >= +1.0% | SHORT butuh <= -1.0%
 
 # Strict Volume & Sideway Filters
 MIN_VOLUME_RATIO = 0.85
@@ -750,7 +767,7 @@ _stats = {
     "trades": 0, "wins": 0, "losses": 0, "pnl": 0.0, "best": 0.0, "worst": 0.0, "ath_pnl": 0.0,
     "hard_sl": 0, "tp_exit": 0, "time_limit_exit": 0, "regime_block": 0,
     "wall_veto": 0, "btc_breaker_veto": 0, "spoof_veto": 0, "absorb_entries": 0,
-    "low_vol_veto": 0, "same_side_veto": 0,
+    "low_vol_veto": 0, "same_side_veto": 0, "trend_align_veto": 0,
     "hist": deque(maxlen=200), "start": time.time(),
 }
 
@@ -1516,6 +1533,48 @@ def scan_one(sym):
             execution_side = _inverted_forced_side
         else:
             execution_side = orig_direction
+
+        # ── FILTER 1B (v23.8): KESESUAIAN ARAH EKSEKUSI vs KONDISI MARKET KOIN ──────────
+        # LONG hanya di koin yang sedang naik / masih mau naik, SHORT hanya di koin yang sedang
+        # turun / masih mau turun. Patokannya arah EKSEKUSI final (berlaku di NORMAL & INVERTED).
+        if TREND_ALIGN_ENABLED:
+            # (a) Kalau arah eksekusi terkunci beda dengan sinyal (INVERTED), hitung ulang skor
+            #     untuk arah eksekusi — skor sinyal asli ada di sisi yang berlawanan.
+            if execution_side != orig_direction:
+                if execution_side == "LONG":
+                    ex_score, ex_sigs = scorer._score_long(df_ta, sym)
+                else:
+                    ex_score, ex_sigs = scorer._score_short(df_ta, sym)
+                btc_reg = _btc_macro.get("regime", "UNKNOWN")
+                if btc_reg == MarketRegime.REGIME_TRENDING_BULL:
+                    ex_score += 10 if execution_side == "LONG" else -20
+                elif btc_reg == MarketRegime.REGIME_TRENDING_BEAR:
+                    ex_score += 10 if execution_side == "SHORT" else -20
+                if ex_score < MIN_SCORE:
+                    _stats["trend_align_veto"] += 1
+                    return None
+                score, sigs = ex_score, ex_sigs
+
+            # (b) Tren 24 jam harus searah (kalau data ticker belum tersedia, cek ini dilewati)
+            tk = tickers_all().get(sym)
+            if tk is not None:
+                pct24 = tk.get("pct", 0.0)
+                if execution_side == "LONG" and pct24 < MIN_24H_ALIGN_PCT:
+                    _stats["trend_align_veto"] += 1
+                    return None
+                if execution_side == "SHORT" and pct24 > -MIN_24H_ALIGN_PCT:
+                    _stats["trend_align_veto"] += 1
+                    return None
+
+            # (c) Tren candle 5m harus searah: harga & EMA9 di sisi yang benar dari EMA21 + momentum searah
+            c_px, c_e9, c_e21, c_m5 = last_row["close"], last_row["e9"], last_row["e21"], last_row["m5"]
+            if execution_side == "LONG":
+                aligned = (c_px > c_e21) and (c_e9 > c_e21) and (c_m5 > 0)
+            else:
+                aligned = (c_px < c_e21) and (c_e9 < c_e21) and (c_m5 < 0)
+            if not aligned:
+                _stats["trend_align_veto"] += 1
+                return None
 
         # ── FILTER 2: DIRECTIONAL SAME-SIDE LOSS GUARD ─────────────────────
         if _last_failed_execution_side is not None and execution_side == _last_failed_execution_side:
