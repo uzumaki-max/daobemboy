@@ -1,26 +1,6 @@
 """
 Bot Scalping v23.4 — BINANCE FUTURES LIVE & DEMO EXECUTION ENGINE
 ====================================================================
-UPDATES v23.8:
-- FILTER KESESUAIAN ARAH vs KONDISI MARKET KOIN: entry LONG hanya di koin yang memang sedang naik /
-  masih mau naik, entry SHORT hanya di koin yang sedang turun / masih mau turun. Berlaku di mode
-  NORMAL maupun INVERTED (patokannya arah EKSEKUSI final, bukan arah sinyal).
-  * Skor: kalau arah eksekusi terkunci beda dengan sinyal (INVERTED), skor dihitung ulang untuk
-    arah eksekusi dan harus >= MIN_SCORE.
-  * Tren 24 jam: LONG butuh perubahan 24j >= +MIN_24H_ALIGN_PCT, SHORT butuh <= -MIN_24H_ALIGN_PCT.
-  * Tren candle 5m: LONG butuh close > EMA21, EMA9 > EMA21 & momentum 5 candle positif
-    (SHORT kebalikannya).
-  Diatur lewat TREND_ALIGN_ENABLED & MIN_24H_ALIGN_PCT.
-
-UPDATES v23.7:
-- SELEKSI KOIN DINAMIS: daftar koin tidak lagi statis. Saat start dan tiap SYMBOL_REFRESH_SEC
-  (default 15 menit), bot mengambil semua kontrak PERPETUAL USDT yang TRADING di Binance Futures,
-  menyaring quoteVolume 24 jam >= MIN_QUOTE_VOLUME_USDT (default 50 juta USDT), lalu mengambil
-  DYNAMIC_TOP_N (default 40) koin dengan |perubahan harga 24 jam| terbesar.
-  Stream kline/depth hanya di-subscribe untuk koin yang baru masuk daftar. BTCUSDT selalu
-  di-subscribe (untuk macro). Kalau gagal ambil data, bot pakai daftar SYMBOLS statis (fallback).
-  Diatur lewat DYNAMIC_SYMBOLS_ENABLED.
-
 UPDATES v23.6:
 - PAPER WARM-UP SAAT START: begitu bot jalan, entry pertama dilakukan di PAPER (posisi virtual,
   tanpa order API, harga market real, TP/SL/LOSS_TIMEOUT sama persis). Statistik paper TIDAK
@@ -148,21 +128,6 @@ MAX_POSITIONS = 1
 # mode pindah ke INVERTED dan entry berikutnya REAL di akun. False = langsung real seperti biasa.
 PAPER_START_ENABLED = True
 
-# ── DYNAMIC SYMBOL SELECTION (v23.7) ───────────────────────────────────────
-# True = daftar koin diambil otomatis dari semua kontrak PERPETUAL USDT Binance Futures:
-# filter volume 24 jam minimum, lalu urut berdasarkan |perubahan harga 24 jam| terbesar.
-# False = pakai daftar SYMBOLS statis seperti sebelumnya.
-DYNAMIC_SYMBOLS_ENABLED = True
-MIN_QUOTE_VOLUME_USDT   = 50_000_000   # minimal volume 24 jam (USDT)
-DYNAMIC_TOP_N           = 40           # jumlah koin teraktif yang di-scan
-SYMBOL_REFRESH_SEC      = 900          # refresh daftar koin tiap 15 menit
-
-# ── TREND ALIGNMENT (v23.8) ────────────────────────────────────────────────
-# True = LONG hanya di koin yang sedang naik / masih mau naik, SHORT hanya di koin yang sedang
-# turun / masih mau turun (berlaku di mode NORMAL & INVERTED, patokannya arah eksekusi final).
-TREND_ALIGN_ENABLED = True
-MIN_24H_ALIGN_PCT   = 1.0    # LONG butuh perubahan 24j >= +1.0% | SHORT butuh <= -1.0%
-
 # Strict Volume & Sideway Filters
 MIN_VOLUME_RATIO = 0.85
 MIN_ADX_TREND    = 20.0
@@ -254,8 +219,6 @@ MIN_TRADES_FOR_WEIGHT = 20
 # ═══════════════════════════════════════════════════════════════════════════
 #  SYMBOLS
 # ═══════════════════════════════════════════════════════════════════════════
-# Daftar statis ini dipakai kalau DYNAMIC_SYMBOLS_ENABLED = False, atau sebagai fallback
-# kalau pengambilan daftar dinamis gagal.
 SYMBOLS = [
     "BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT",
     "ADAUSDT", "DOGEUSDT", "AVAXUSDT", "TRXUSDT", "DOTUSDT",
@@ -757,17 +720,13 @@ _ws_last_msg_ts  = time.time()
 WS_STALE_SEC     = 30
 MARKPRICE_FRESH_SEC = 10
 
-# v23.7: pencatat simbol yang sudah di-subscribe (supaya tidak subscribe dobel saat daftar koin berubah)
-_sub_kline = set()
-_sub_depth = set()
-
 _macro = {"btc": "UNKNOWN"}
 _ks    = {"active": False, "reason": "", "resume": 0, "consec": 0, "daily": 0.0, "day_reset": 0}
 _stats = {
     "trades": 0, "wins": 0, "losses": 0, "pnl": 0.0, "best": 0.0, "worst": 0.0, "ath_pnl": 0.0,
     "hard_sl": 0, "tp_exit": 0, "time_limit_exit": 0, "regime_block": 0,
     "wall_veto": 0, "btc_breaker_veto": 0, "spoof_veto": 0, "absorb_entries": 0,
-    "low_vol_veto": 0, "same_side_veto": 0, "trend_align_veto": 0,
+    "low_vol_veto": 0, "same_side_veto": 0,
     "hist": deque(maxlen=200), "start": time.time(),
 }
 
@@ -1534,48 +1493,6 @@ def scan_one(sym):
         else:
             execution_side = orig_direction
 
-        # ── FILTER 1B (v23.8): KESESUAIAN ARAH EKSEKUSI vs KONDISI MARKET KOIN ──────────
-        # LONG hanya di koin yang sedang naik / masih mau naik, SHORT hanya di koin yang sedang
-        # turun / masih mau turun. Patokannya arah EKSEKUSI final (berlaku di NORMAL & INVERTED).
-        if TREND_ALIGN_ENABLED:
-            # (a) Kalau arah eksekusi terkunci beda dengan sinyal (INVERTED), hitung ulang skor
-            #     untuk arah eksekusi — skor sinyal asli ada di sisi yang berlawanan.
-            if execution_side != orig_direction:
-                if execution_side == "LONG":
-                    ex_score, ex_sigs = scorer._score_long(df_ta, sym)
-                else:
-                    ex_score, ex_sigs = scorer._score_short(df_ta, sym)
-                btc_reg = _btc_macro.get("regime", "UNKNOWN")
-                if btc_reg == MarketRegime.REGIME_TRENDING_BULL:
-                    ex_score += 10 if execution_side == "LONG" else -20
-                elif btc_reg == MarketRegime.REGIME_TRENDING_BEAR:
-                    ex_score += 10 if execution_side == "SHORT" else -20
-                if ex_score < MIN_SCORE:
-                    _stats["trend_align_veto"] += 1
-                    return None
-                score, sigs = ex_score, ex_sigs
-
-            # (b) Tren 24 jam harus searah (kalau data ticker belum tersedia, cek ini dilewati)
-            tk = tickers_all().get(sym)
-            if tk is not None:
-                pct24 = tk.get("pct", 0.0)
-                if execution_side == "LONG" and pct24 < MIN_24H_ALIGN_PCT:
-                    _stats["trend_align_veto"] += 1
-                    return None
-                if execution_side == "SHORT" and pct24 > -MIN_24H_ALIGN_PCT:
-                    _stats["trend_align_veto"] += 1
-                    return None
-
-            # (c) Tren candle 5m harus searah: harga & EMA9 di sisi yang benar dari EMA21 + momentum searah
-            c_px, c_e9, c_e21, c_m5 = last_row["close"], last_row["e9"], last_row["e21"], last_row["m5"]
-            if execution_side == "LONG":
-                aligned = (c_px > c_e21) and (c_e9 > c_e21) and (c_m5 > 0)
-            else:
-                aligned = (c_px < c_e21) and (c_e9 < c_e21) and (c_m5 < 0)
-            if not aligned:
-                _stats["trend_align_veto"] += 1
-                return None
-
         # ── FILTER 2: DIRECTIONAL SAME-SIDE LOSS GUARD ─────────────────────
         if _last_failed_execution_side is not None and execution_side == _last_failed_execution_side:
             required_score = MIN_SCORE + SAME_SIDE_EXTRA_SCORE
@@ -1675,14 +1592,12 @@ def t_monitor():
 
 def t_slot_filler(syms):
     scan_idx = 0
+    n_bat = max(1, math.ceil(len(syms) / BATCH_SIZE))
     while True:
         try:
             slots = MAX_POSITIONS - len(live_positions)
             if slots <= 0 or ks_check()[0] or weekly_target_check()[0]:
                 time.sleep(SLOT_FILL_INT); continue
-
-            # v23.7: jumlah batch dihitung ulang tiap putaran karena daftar koin bisa berubah
-            n_bat = max(1, math.ceil(len(syms) / BATCH_SIZE))
 
             now = time.time()
             with _lock:
@@ -1741,97 +1656,6 @@ def t_macro():
         except Exception as e:
             _log_err("t_macro", e)
         time.sleep(10)
-
-# ═══════════════════════════════════════════════════════════════════════════
-#  DYNAMIC SYMBOL SELECTION (v23.7)
-# ═══════════════════════════════════════════════════════════════════════════
-
-def _perp_usdt_symbols(info) -> set:
-    """Semua kontrak PERPETUAL quote USDT berstatus TRADING (tanpa kontrak delivery / nama non-ASCII)."""
-    out = set()
-    for s in info.get("symbols", []):
-        try:
-            sym = s["symbol"]
-            if (s.get("status") == "TRADING" and s.get("contractType") == "PERPETUAL"
-                    and s.get("quoteAsset") == "USDT" and sym.isascii() and "_" not in sym):
-                out.add(sym)
-        except Exception:
-            pass
-    return out
-
-def select_dynamic_symbols(perp_valid: set) -> List[str]:
-    """Filter quoteVolume 24 jam >= MIN_QUOTE_VOLUME_USDT, urut |perubahan harga 24 jam| terbesar, ambil top N."""
-    raw = _rest_call("dyn_ticker", client.futures_ticker, retries=1)
-    cands = []
-    for t in raw:
-        sym = t.get("symbol")
-        if sym not in perp_valid:
-            continue
-        try:
-            qv = float(t["quoteVolume"])
-            pct = abs(float(t["priceChangePercent"]))
-        except Exception:
-            continue
-        if qv < MIN_QUOTE_VOLUME_USDT:
-            continue
-        cands.append((sym, pct))
-    cands.sort(key=lambda x: x[1], reverse=True)
-    return [s for s, _ in cands[:DYNAMIC_TOP_N]]
-
-def _subscribe_new_symbols(new_syms: List[str]):
-    """Subscribe stream kline 5m & depth hanya untuk koin yang belum pernah di-subscribe, lalu bootstrap data historisnya."""
-    new_k = [s for s in new_syms if s not in _sub_kline]
-    new_d = [s for s in new_syms if s not in _sub_depth]
-
-    for i in range(0, len(new_k), 50):
-        chunk = new_k[i:i + 50]
-        twm.start_futures_multiplex_socket(
-            callback=handle_kline_multiplex,
-            streams=[f"{s.lower()}@kline_5m" for s in chunk]
-        )
-        _sub_kline.update(chunk)
-        time.sleep(0.15)
-
-    for i in range(0, len(new_d), DEPTH_SOCKET_CHUNK):
-        chunk = new_d[i:i + DEPTH_SOCKET_CHUNK]
-        twm.start_futures_multiplex_socket(
-            callback=handle_depth_multiplex,
-            streams=[f"{s.lower()}@depth10" for s in chunk]
-        )
-        _sub_depth.update(chunk)
-        time.sleep(0.15)
-
-    # Bootstrap data historis di thread ini supaya scanner tidak timeout saat pertama kali memindai koin baru
-    for s in new_k:
-        with _kline_lock:
-            has = s in _kline_cache
-        if not has:
-            _bootstrap_klines(s, Client.KLINE_INTERVAL_5MINUTE, 100)
-
-def t_symbol_refresh(syms: List[str], perp_valid: set):
-    """Refresh daftar koin teraktif tiap SYMBOL_REFRESH_SEC. Daftar `syms` diperbarui in-place
-    supaya t_slot_filler & t_rescan otomatis memakai daftar terbaru."""
-    while True:
-        time.sleep(SYMBOL_REFRESH_SEC)
-        try:
-            new_list = select_dynamic_symbols(perp_valid)
-            if not new_list:
-                print("  ⚠️ [SYMBOL REFRESH] Hasil kosong — daftar koin lama dipertahankan.")
-                continue
-
-            _subscribe_new_symbols(new_list)
-
-            old = set(syms)
-            added = [s for s in new_list if s not in old]
-            removed = [s for s in syms if s not in set(new_list)]
-            syms[:] = new_list
-
-            now_wita = datetime.now(tz=WITA_TZ).strftime("%H:%M:%S")
-            print(f"\n  🔁 [SYMBOL REFRESH {now_wita} WITA] {len(new_list)} koin aktif (vol24h >= {MIN_QUOTE_VOLUME_USDT/1e6:.0f}M) | +{len(added)} baru, -{len(removed)} keluar")
-            if added:
-                print(f"      ➕ {', '.join(added[:15])}{' ...' if len(added) > 15 else ''}")
-        except Exception as e:
-            _log_err("t_symbol_refresh", e)
 
 def handle_all_ticker(msg):
     global _ws_last_msg_ts, _ws_ticker_cache, _ws_ticker_ts
@@ -1918,35 +1742,18 @@ def run_bot():
 
     syms = list(dict.fromkeys([s for s in SYMBOLS if s in valid]))
 
-    # v23.7: seleksi koin dinamis (fallback ke daftar statis kalau gagal / hasil kosong)
-    perp_valid = _perp_usdt_symbols(info)
-    if DYNAMIC_SYMBOLS_ENABLED:
-        try:
-            dyn = select_dynamic_symbols(perp_valid)
-            if dyn:
-                syms = dyn
-                print(f"  🎯 [DYNAMIC SYMBOLS] {len(syms)} koin teraktif (vol24h >= {MIN_QUOTE_VOLUME_USDT/1e6:.0f}M USDT, urut |perubahan 24j|): {', '.join(syms[:10])} ...")
-            else:
-                print("  ⚠️ [DYNAMIC SYMBOLS] Hasil kosong — pakai daftar SYMBOLS statis.")
-        except Exception as e:
-            print(f"  ⚠️ [DYNAMIC SYMBOLS] Gagal ambil daftar dinamis ({type(e).__name__}: {e}) — pakai daftar SYMBOLS statis.")
-
     twm.start()
     twm.start_all_mark_price_socket(callback=handle_mark_price, fast=MARK_PRICE_FAST)
     twm.start_futures_multiplex_socket(callback=handle_all_ticker, streams=["!ticker@arr"])
 
-    # v23.7: BTCUSDT selalu di-subscribe (dipakai t_macro) walau tidak masuk daftar koin aktif
-    kline_syms = list(dict.fromkeys(syms + ["BTCUSDT"]))
-    kline_streams = [f"{s.lower()}@kline_5m" for s in kline_syms]
+    kline_streams = [f"{s.lower()}@kline_5m" for s in syms]
     twm.start_futures_multiplex_socket(callback=handle_kline_multiplex, streams=kline_streams)
-    _sub_kline.update(kline_syms)
     twm.start_futures_multiplex_socket(callback=handle_btc_aggtrade, streams=["btcusdt@aggtrade"])
 
     for i in range(0, len(syms), DEPTH_SOCKET_CHUNK):
         chunk = syms[i:i + DEPTH_SOCKET_CHUNK]
         depth_streams = [f"{s.lower()}@depth10" for s in chunk]
         twm.start_futures_multiplex_socket(callback=handle_depth_multiplex, streams=depth_streams)
-        _sub_depth.update(chunk)
         time.sleep(0.15)
 
     print("  ⏳ Memulai Instant Warm-Up: Sinkronisasi data awal WebSocket...")
@@ -1958,8 +1765,6 @@ def run_bot():
     threading.Thread(target=t_slot_filler, args=(syms,), daemon=True).start()
     threading.Thread(target=t_rescan, args=(syms,), daemon=True).start()
     threading.Thread(target=t_macro, daemon=True).start()
-    if DYNAMIC_SYMBOLS_ENABLED:
-        threading.Thread(target=t_symbol_refresh, args=(syms, perp_valid), daemon=True).start()
 
     _rescan_q.put(1)
     
