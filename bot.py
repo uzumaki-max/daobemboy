@@ -1,6 +1,13 @@
 """
 Bot Scalping v23.4 — BINANCE FUTURES LIVE & DEMO EXECUTION ENGINE
 ====================================================================
+UPDATES v23.7:
+- TAMBAH PROFIT TIME LIMIT: kalau posisi terus-menerus PROFIT selama MAX_PROFIT_HOLD_SECONDS
+  (default 3600 detik = 1 jam), posisi langsung di-close (reason: PROFIT_TIMEOUT).
+  Kalau di tengah jalan posisi masuk MINUS, timer profit di-RESET ke 0 dan baru mulai hitung
+  lagi saat posisi profit kembali. Berlaku untuk posisi real maupun paper.
+- TAMBAH TOTAL MINUS TERBESAR (ATL PnL): titik terendah PnL kumulatif real, pasangan dari ATH PnL.
+
 UPDATES v23.6:
 - PAPER WARM-UP SAAT START: begitu bot jalan, entry pertama dilakukan di PAPER (posisi virtual,
   tanpa order API, harga market real, TP/SL/LOSS_TIMEOUT sama persis). Statistik paper TIDAK
@@ -81,7 +88,7 @@ api_secret = os.getenv("API_SECRET")
 # ═══════════════════════════════════════════════════════════════════════════
 #  ACCOUNT CONFIGURATION
 # ═══════════════════════════════════════════════════════════════════════════
-USE_DEMO_ACCOUNT = True  # True = Binance Futures Testnet (Demo) | False = Real Binance Mainnet
+USE_DEMO_ACCOUNT = False  # True = Binance Futures Testnet (Demo) | False = Real Binance Mainnet
 
 if USE_DEMO_ACCOUNT:
     client = Client(api_key, api_secret, testnet=True)
@@ -120,7 +127,7 @@ twm = _create_twm()
 # ═══════════════════════════════════════════════════════════════════════════
 
 LEVERAGE      = 20
-ORDER_USDT    = 51.0     # MARGIN per trade. TP/SL & target mingguan otomatis ikut nilai ini.
+ORDER_USDT    = 3.0     # MARGIN per trade. TP/SL & target mingguan otomatis ikut nilai ini.
 MAX_POSITIONS = 1
 
 # ── PAPER WARM-UP (v23.6) ──────────────────────────────────────────────────
@@ -172,6 +179,11 @@ COIN_COOLDOWN_SEC = 900    # 15 menit cooldown setelah exit per koin
 # Kalau posisi minus TERUS-MENERUS selama durasi ini -> langsung cut (reason: LOSS_TIMEOUT).
 # Kalau posisi sempat kembali profit, timer minus di-reset dan mulai hitung lagi dari 0 saat minus lagi.
 MAX_LOSS_HOLD_SECONDS = 3600   # 1 jam
+
+# ── PROFIT TIME LIMIT (v23.7) ──────────────────────────────────────────────
+# Kalau posisi profit TERUS-MENERUS selama durasi ini -> langsung close (reason: PROFIT_TIMEOUT).
+# Kalau posisi sempat masuk minus, timer profit di-reset dan mulai hitung lagi dari 0 saat profit lagi.
+MAX_PROFIT_HOLD_SECONDS = 3600   # 1 jam
 
 def tp_sl_usdt(margin: float = None) -> Tuple[float, float]:
     """Return (TP_USDT, SL_USDT) per trade berdasarkan margin (default ORDER_USDT)."""
@@ -724,7 +736,8 @@ _macro = {"btc": "UNKNOWN"}
 _ks    = {"active": False, "reason": "", "resume": 0, "consec": 0, "daily": 0.0, "day_reset": 0}
 _stats = {
     "trades": 0, "wins": 0, "losses": 0, "pnl": 0.0, "best": 0.0, "worst": 0.0, "ath_pnl": 0.0,
-    "hard_sl": 0, "tp_exit": 0, "time_limit_exit": 0, "regime_block": 0,
+    "atl_pnl": 0.0,   # v23.7: total minus terbesar (titik terendah PnL kumulatif)
+    "hard_sl": 0, "tp_exit": 0, "time_limit_exit": 0, "profit_time_exit": 0, "regime_block": 0,
     "wall_veto": 0, "btc_breaker_veto": 0, "spoof_veto": 0, "absorb_entries": 0,
     "low_vol_veto": 0, "same_side_veto": 0,
     "hist": deque(maxlen=200), "start": time.time(),
@@ -1062,6 +1075,7 @@ def _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, exec
         "order_id": None,
         "entry_fee": None,
         "loss_since": None,
+        "profit_since": None,   # v23.7: timestamp mulai profit terus-menerus (None = sedang tidak profit)
         "paper": True,
     }
 
@@ -1245,6 +1259,7 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
         "order_id": order_res.get("orderId"),
         "entry_fee": entry_fill["fee"] if entry_fill else None,
         "loss_since": None,   # v23.4: timestamp mulai minus terus-menerus (None = sedang tidak minus)
+        "profit_since": None, # v23.7: timestamp mulai profit terus-menerus (None = sedang tidak profit)
     }
 
     with _lock:
@@ -1394,6 +1409,10 @@ def live_close(sym, reason, price=None):
     if _stats["pnl"] > _stats["ath_pnl"]:
         _stats["ath_pnl"] = _stats["pnl"]
 
+    # v23.7: total minus terbesar (titik terendah PnL kumulatif)
+    if _stats["pnl"] < _stats["atl_pnl"]:
+        _stats["atl_pnl"] = _stats["pnl"]
+
     ks_upd(pnl)
 
     if won:
@@ -1406,6 +1425,7 @@ def live_close(sym, reason, price=None):
     if reason == "SL": _stats["hard_sl"] += 1
     elif reason == "TP": _stats["tp_exit"] += 1
     elif reason == "LOSS_TIMEOUT": _stats["time_limit_exit"] += 1
+    elif reason == "PROFIT_TIMEOUT": _stats["profit_time_exit"] += 1
 
     trade_log.append({
         "sym": sym, "side": side, "entry": round(entry, 7),
@@ -1426,6 +1446,9 @@ def monitor_positions():
     # v23.4: TP / SL + LOSS TIME LIMIT.
     # Loss time limit: kalau posisi minus terus-menerus >= MAX_LOSS_HOLD_SECONDS -> cut.
     # Kalau posisi kembali profit, timer minus di-reset.
+    # v23.7: + PROFIT TIME LIMIT.
+    # Profit time limit: kalau posisi profit terus-menerus >= MAX_PROFIT_HOLD_SECONDS -> close.
+    # Kalau posisi masuk minus, timer profit di-reset.
     for sym in list(live_positions.keys()):
         pos = live_positions.get(sym)
         if pos is None or pos.get("_r") or pos.get("_closing"): continue
@@ -1442,11 +1465,14 @@ def monitor_positions():
             if px <= tp_px: live_close(sym, "TP", tp_px); continue
             if px >= sl_px: live_close(sym, "SL", sl_px); continue
 
-        # ── LOSS TIME LIMIT (v23.4) ────────────────────────────────────
+        # ── LOSS TIME LIMIT (v23.4) + PROFIT TIME LIMIT (v23.7) ────────
         entry = pos["entry"]
         in_loss = (px < entry) if side == "LONG" else (px > entry)
+        in_profit = (px > entry) if side == "LONG" else (px < entry)
+        now = time.time()
+
         if in_loss:
-            now = time.time()
+            pos["profit_since"] = None           # v23.7: masuk minus -> timer profit di-reset
             if pos.get("loss_since") is None:
                 pos["loss_since"] = now          # mulai hitung durasi minus
             elif now - pos["loss_since"] >= MAX_LOSS_HOLD_SECONDS:
@@ -1454,6 +1480,14 @@ def monitor_positions():
                 continue
         else:
             pos["loss_since"] = None             # kembali profit -> timer minus di-reset
+            if in_profit:
+                if pos.get("profit_since") is None:
+                    pos["profit_since"] = now    # v23.7: mulai hitung durasi profit
+                elif now - pos["profit_since"] >= MAX_PROFIT_HOLD_SECONDS:
+                    live_close(sym, "PROFIT_TIMEOUT", px)
+                    continue
+            else:
+                pos["profit_since"] = None       # harga pas di entry -> timer profit di-reset
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  SCANNER THREAD & STRICT FILTERS
@@ -1551,8 +1585,8 @@ def print_inline():
     forced_str = f"({_inverted_forced_side})" if _inverted_forced_side else ""
     failed_str = f"| SameSideLock:{_last_failed_execution_side}" if _last_failed_execution_side else ""
     acc_mode = "DEMO TESTNET" if USE_DEMO_ACCOUNT else "REAL MAINNET"
-    print(f"        ┌ [API ENGINE v23.5 ({acc_mode}) - MODE: {mode_str}{forced_str}] {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']} PnL:{pnl:+.4f}U {failed_str}")
-    print(f"        └ TP:{_stats['tp_exit']} SL:{_stats['hard_sl']} LossTO:{_stats['time_limit_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']} | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
+    print(f"        ┌ [API ENGINE v23.7 ({acc_mode}) - MODE: {mode_str}{forced_str}] {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']} PnL:{pnl:+.4f}U {failed_str}")
+    print(f"        └ TP:{_stats['tp_exit']} SL:{_stats['hard_sl']} LossTO:{_stats['time_limit_exit']} ProfitTO:{_stats['profit_time_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']} | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
 
 def print_full():
     n = _stats["wins"] + _stats["losses"]
@@ -1568,10 +1602,10 @@ def print_full():
     print(f"\n  {'─'*72}")
     print(f"    🔔 INSTITUTIONAL SCALPING DASHBOARD ({acc_mode} | MODE: {mode_str}{forced_str}){failed_str} [{now_wita}]")
     print(f"    🎯 {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']}")
-    print(f"    💰 Margin:${ORDER_USDT:.2f} | TP:+{tp_u:.2f}U | SL:-{sl_u:.2f}U per trade | LossTimeLimit:{MAX_LOSS_HOLD_SECONDS/60:.0f}m")
-    print(f"    PnL Net:{pnl:+.5f}U | Weekly PnL:{_weekly_pnl:+.5f}U / Target:${weekly_target_usdt():.2f}U | ATH PnL:{_stats['ath_pnl']:+.5f}U")
+    print(f"    💰 Margin:${ORDER_USDT:.2f} | TP:+{tp_u:.2f}U | SL:-{sl_u:.2f}U per trade | LossTimeLimit:{MAX_LOSS_HOLD_SECONDS/60:.0f}m | ProfitTimeLimit:{MAX_PROFIT_HOLD_SECONDS/60:.0f}m")
+    print(f"    PnL Net:{pnl:+.5f}U | Weekly PnL:{_weekly_pnl:+.5f}U / Target:${weekly_target_usdt():.2f}U | ATH PnL:{_stats['ath_pnl']:+.5f}U | ATL PnL (Minus Terbesar):{_stats['atl_pnl']:+.5f}U")
     print(f"    🏆 Best Win:{_stats['best']:+.5f}U | 💥 Worst Loss:{_stats['worst']:+.5f}U")
-    print(f"    📈 Exit: TP:{_stats['tp_exit']} | SL:{_stats['hard_sl']} | LossTimeout:{_stats['time_limit_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']}")
+    print(f"    📈 Exit: TP:{_stats['tp_exit']} | SL:{_stats['hard_sl']} | LossTimeout:{_stats['time_limit_exit']} | ProfitTimeout:{_stats['profit_time_exit']} | VolVeto:{_stats['low_vol_veto']} | SameSideVeto:{_stats['same_side_veto']}")
 
     if trade_log:
         print(f"    {'─'*68}\n    📋 Last 5 Trades (Makassar / WITA Timezone):")
@@ -1580,7 +1614,7 @@ def print_full():
             in_t = t.get("in_wita", "--:--:--")
             out_t = t.get("out_wita", "--:--:--")
             mode_lbl = f"[{t.get('mode', 'NORMAL')}]"
-            print(f"        {em} {t['sym']:<12} {t['side']:<5} {mode_lbl:<10} {t['pnl']:+.5f}U (G:{t.get('gross', 0.0):+.4f}{'*' if t.get('est') else ''}) {t['hold']}s — {t['reason']:<12} | In:{in_t} Out:{out_t}")
+            print(f"        {em} {t['sym']:<12} {t['side']:<5} {mode_lbl:<10} {t['pnl']:+.5f}U (G:{t.get('gross', 0.0):+.4f}{'*' if t.get('est') else ''}) {t['hold']}s — {t['reason']:<14} | In:{in_t} Out:{out_t}")
     print(f"  {'─'*72}")
 
 def t_monitor():
@@ -1723,7 +1757,7 @@ def run_bot():
     acc_type_str = "BINANCE FUTURES DEMO (TESTNET)" if USE_DEMO_ACCOUNT else "BINANCE FUTURES REAL MAINNET"
     tp_u, sl_u = tp_sl_usdt()
     print("╔════════════════════════════════════════════════════════════════════╗")
-    print(f"║  💎 BOT SCALPING v23.5 — LIVE BINANCE API EXECUTION ENGINE         ║")
+    print(f"║  💎 BOT SCALPING v23.7 — LIVE BINANCE API EXECUTION ENGINE         ║")
     print(f"║  MODE AKUN: {acc_type_str:<51} ║")
     print("║  1. Mode Awal: NORMAL (Arah Bebas Sesuai Sinyal Indikator)         ║")
     print("║  2. Strict Filter: Volume Ratio >= 0.85 & ADX >= 20 (Anti-Sideway) ║")
@@ -1732,6 +1766,7 @@ def run_bot():
     print(f"║  5. Margin=${ORDER_USDT:.2f} | TP=+${tp_u:.2f} | SL=-${sl_u:.2f} per trade               ║")
     print(f"║  6. Loss Time Limit: cut kalau minus terus {MAX_LOSS_HOLD_SECONDS/60:.0f} menit (reset jika profit) ║")
     print(f"║  7. Paper Warm-Up: {'AKTIF (paper dulu, real mulai INVERTED)' if PAPER_START_ENABLED else 'NONAKTIF (langsung real)':<46} ║")
+    print(f"║  8. Profit Time Limit: close kalau profit terus {MAX_PROFIT_HOLD_SECONDS/60:.0f} mnt (reset jika minus) ║")
     print("╚════════════════════════════════════════════════════════════════════╝")
     
     try:
